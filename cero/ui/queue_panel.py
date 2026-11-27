@@ -160,6 +160,8 @@ class QueuePanel(Gtk.Box):
         scroll.set_child(body)
         self.append(scroll)
 
+        self._last_queue_items: list[QueueItem] = []
+        self._last_queue_current_id: str = ""
         self.artwork.load_into_picture(self._now_pic, "", title="CERO", size=184, kind="cero")
         self.ma_service.on_state_changed(self._on_state)
         self.ma_service.on_queue_changed(self._on_queue)
@@ -276,11 +278,17 @@ class QueuePanel(Gtk.Box):
         else:
             self._quality_btn.set_visible(False)
 
+        if self._last_queue_items and st.queue_item_id and st.queue_item_id != self._last_queue_current_id:
+            if any(qi.queue_item_id == st.queue_item_id for qi in self._last_queue_items):
+                self._on_queue(self._last_queue_items, st.queue_item_id)
+
     def _on_queue(self, items: list[QueueItem], current_item_id: str) -> None:
+        self._last_queue_items = list(items)
         while (child := self._queue_list.get_first_child()) is not None:
             self._queue_list.remove(child)
 
         if not items:
+            self._last_queue_current_id = ""
             self._next_hdr.set_label("Next up")
             empty = Gtk.Label(label="Queue is empty", xalign=0.0)
             empty.add_css_class("subtitle-dim")
@@ -288,11 +296,25 @@ class QueuePanel(Gtk.Box):
             return
 
         start_idx = 0
+        matched_id = ""
         if current_item_id:
             for idx, qi in enumerate(items):
                 if qi.queue_item_id == current_item_id:
                     start_idx = idx + 1
+                    matched_id = qi.queue_item_id
                     break
+        if not matched_id:
+            st = self._current_state
+            for idx, qi in enumerate(items):
+                if st.queue_item_id and qi.queue_item_id == st.queue_item_id:
+                    start_idx = idx + 1
+                    matched_id = qi.queue_item_id
+                    break
+                if st.uri and getattr(qi.media_item, "uri", None) == st.uri:
+                    start_idx = idx + 1
+                    matched_id = qi.queue_item_id
+                    break
+        self._last_queue_current_id = matched_id
 
         remaining = items[start_idx:]
         total_secs = sum(

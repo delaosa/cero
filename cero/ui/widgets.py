@@ -1014,7 +1014,7 @@ class QuickPickCard(Gtk.Box):
         self.set_hexpand(True)
         self.set_cursor(Gdk.Cursor.new_from_name("pointer"))
 
-        name = getattr(item, "name", "") or "Untitled"
+        name = ma_service.display_name(item) or "Untitled"
         kind = media_kind(item)
         frame, pic = make_cover_frame(56, circular=False)
         url = ma_service.resolve_image_url(item, size=120)

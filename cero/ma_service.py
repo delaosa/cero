@@ -160,6 +160,17 @@ class NowPlayingState:
 
 
 @dataclass
+class _PlaybackContext:
+    """Tracks the collection (Album / Playlist / Artist) started from CERO for a queue."""
+
+    media: Any
+    queue_item_ids: set[str] | None = None
+    excluded_item_ids: set[str] = field(default_factory=set)
+    command_done: bool = False
+    truncated: bool = False
+
+
+@dataclass
 class HomeContent:
     recently_played: list[Any] = field(default_factory=list)
     recommendations: list[RecommendationFolder] = field(default_factory=list)
@@ -208,7 +219,7 @@ class MAService:
 
         self._cached_queue_items: list[QueueItem] = []
         self._last_fetched_queue_key: tuple[str, int | None, str | None] = ("", None, None)
-        self._playback_context_by_queue: dict[str, Any] = {}
+        self._playback_context_by_queue: dict[str, _PlaybackContext] = {}
         self._startup_suppress_until: float = 0.0
         self._manual_player_selection: bool = False
 
@@ -762,11 +773,23 @@ class MAService:
         "subsonic": "Subsonic",
     }
 
+    @staticmethod
+    def _strip_ep_suffix(name: str) -> str:
+        """Removes trailing ' - EP' or ' (EP)' from an album title."""
+        text = (name or "").strip()
+        for suffix in (" - EP", " (EP)"):
+            if text.endswith(suffix) and len(text) > len(suffix):
+                return text[: -len(suffix)].rstrip()
+        return text
+
     @classmethod
     def display_name(cls, item: Any) -> str:
-        """Name to show for an item; a service's favorites list gets the service in parentheses."""
+        """Name to show for an item; strips EP suffix on albums and appends service on favorites playlists."""
         name = getattr(item, "name", "") or ""
-        domain = cls.favorites_playlist_domain(item) if getattr(item, "media_type", None) == MediaType.PLAYLIST else None
+        mt = getattr(item, "media_type", None)
+        if mt == MediaType.ALBUM:
+            return cls._strip_ep_suffix(name)
+        domain = cls.favorites_playlist_domain(item) if mt == MediaType.PLAYLIST else None
         if not domain:
             return name
         service = cls._SERVICE_NAMES.get(domain) or domain.replace("_", " ").title()
@@ -835,7 +858,7 @@ class MAService:
             title = getattr(media_item, "name", "") or qi.name or ""
             artist = format_artists(media_item)
             album_obj = getattr(media_item, "album", None)
-            album = getattr(album_obj, "name", "") if album_obj else ""
+            album = self._strip_ep_suffix(getattr(album_obj, "name", "")) if album_obj else ""
             uri = getattr(media_item, "uri", "") or ""
             favorite = bool(getattr(media_item, "favorite", False))
             duration = float(qi.duration or getattr(media_item, "duration", 0) or 0)
@@ -850,7 +873,7 @@ class MAService:
             pm = player.current_media
             title = pm.title or ""
             artist = pm.artist or ""
-            album = pm.album or ""
+            album = self._strip_ep_suffix(pm.album or "")
             uri = pm.uri or ""
             queue_item_id = pm.queue_item_id or ""
             image_url = pm.image_url or ""
@@ -926,7 +949,12 @@ class MAService:
             is_local=is_local,
         )
 
-        source_context = self._playback_context_by_queue.get(qid) if qid else None
+        source_context = self._resolve_source_context(
+            qid,
+            queue_item_id,
+            media_item,
+            is_optimistic=(pending is not None and self._optimistic_track is not None),
+        )
         return NowPlayingState(
             connected=True,
             player_id=player.player_id,
@@ -952,6 +980,66 @@ class MAService:
             source_context=source_context,
             quality=quality,
         )
+
+    @staticmethod
+    def _same_media_item(a: Any, b: Any) -> bool:
+        """Best-effort match between two MA media items (e.g. an Album and a track's album)."""
+        if a is None or b is None:
+            return False
+        ua = str(getattr(a, "uri", "") or "")
+        ub = str(getattr(b, "uri", "") or "")
+        if ua and ub and ua == ub:
+            return True
+        keys_a: set[tuple[str, str]] = set()
+        for pm in getattr(a, "provider_mappings", None) or ():
+            if getattr(pm, "item_id", None):
+                keys_a.add((str(getattr(pm, "provider_domain", "")), str(pm.item_id)))
+        if getattr(a, "provider", None) and getattr(a, "item_id", None):
+            keys_a.add((str(a.provider), str(a.item_id)))
+        for pm in getattr(b, "provider_mappings", None) or ():
+            if getattr(pm, "item_id", None) and (
+                str(getattr(pm, "provider_domain", "")),
+                str(pm.item_id),
+            ) in keys_a:
+                return True
+        if getattr(b, "provider", None) and getattr(b, "item_id", None):
+            if (str(b.provider), str(b.item_id)) in keys_a:
+                return True
+        na = (getattr(a, "name", "") or "").casefold().strip()
+        nb = (getattr(b, "name", "") or "").casefold().strip()
+        if na and nb and na == nb:
+            return True
+        return False
+
+    def _resolve_source_context(
+        self,
+        qid: str,
+        queue_item_id: str,
+        media_item: Any,
+        *,
+        is_optimistic: bool,
+    ) -> Any:
+        """Returns the active playback context if it still matches what is playing."""
+        if not qid:
+            return None
+        ctx = self._playback_context_by_queue.get(qid)
+        if ctx is None:
+            return None
+        if not is_optimistic:
+            if (
+                ctx.queue_item_ids is not None
+                and not ctx.truncated
+                and queue_item_id
+                and queue_item_id not in ctx.queue_item_ids
+            ):
+                self._playback_context_by_queue.pop(qid, None)
+                return None
+            if getattr(ctx.media, "media_type", None) == MediaType.ALBUM:
+                track_alb = getattr(media_item, "album", None) if media_item is not None else None
+                if track_alb is not None and not self._same_media_item(ctx.media, track_alb):
+                    self._playback_context_by_queue.pop(qid, None)
+                    return None
+        return ctx.media
 
     def _build_quality_info(
         self,
@@ -1137,7 +1225,7 @@ class MAService:
         return {
             "title": getattr(media, "name", "") or getattr(item, "name", "") or "",
             "artist": format_artists(media),
-            "album": getattr(alb_obj, "name", "") if alb_obj else "",
+            "album": self._strip_ep_suffix(getattr(alb_obj, "name", "")) if alb_obj else "",
             "uri": getattr(media, "uri", "") or "",
             "queue_item_id": getattr(item, "queue_item_id", "") or "",
             "image_url": self.resolve_image_url(item, size=300)
@@ -1638,6 +1726,7 @@ class MAService:
             qid = self.active_queue_id
         if not qid:
             raise RuntimeError("No player is available in Music Assistant")
+        ctx_set = False
         if option in (QueueOption.REPLACE, QueueOption.PLAY):
             prev_snap = self.get_now_playing()
             prev_key = prev_snap.queue_item_id or prev_snap.uri
@@ -1646,7 +1735,16 @@ class MAService:
                 MediaType.ALBUM,
                 MediaType.ARTIST,
             ):
-                self._playback_context_by_queue[qid] = media
+                prev_ids = (
+                    {qi.queue_item_id for qi in self._cached_queue_items if qi.queue_item_id}
+                    if option == QueueOption.PLAY
+                    else set()
+                )
+                self._playback_context_by_queue[qid] = _PlaybackContext(
+                    media=media,
+                    excluded_item_ids=prev_ids,
+                )
+                ctx_set = True
             else:
                 self._playback_context_by_queue.pop(qid, None)
             cand = preview_item
@@ -1660,6 +1758,16 @@ class MAService:
             )
         if option != QueueOption.ADD:
             await self._clear_other_queues(qid)
+        if (
+            not isinstance(media, list)
+            and getattr(media, "media_type", None) == MediaType.ALBUM
+            and not self._has_available_provider(media)
+        ):
+            resolved_alb, resolved_tracks = await self.get_album_tracks(media)
+            if resolved_tracks:
+                media = resolved_alb
+                if ctx_set and (ctx := self._playback_context_by_queue.get(qid)) is not None:
+                    ctx.media = media
         try:
             await self.client.player_queues.play_media(
                 queue_id=qid,
@@ -1669,10 +1777,48 @@ class MAService:
                 start_item=start_item,
                 shuffle=shuffle,
             )
+        except MusicAssistantError:
+            # Fallback if an album (e.g. a stub or removed-provider library entry) cannot be played directly
+            retried = False
+            if not isinstance(media, list) and getattr(media, "media_type", None) == MediaType.ALBUM:
+                try:
+                    resolved_alb, resolved_tracks = await self.get_album_tracks(media)
+                    if resolved_tracks and (
+                        str(getattr(resolved_alb, "provider", "")),
+                        str(getattr(resolved_alb, "item_id", "")),
+                    ) != (
+                        str(getattr(media, "provider", "")),
+                        str(getattr(media, "item_id", "")),
+                    ):
+                        media = resolved_alb
+                        if ctx_set and (ctx := self._playback_context_by_queue.get(qid)) is not None:
+                            ctx.media = media
+                        await self.client.player_queues.play_media(
+                            queue_id=qid,
+                            media=media,
+                            option=option,
+                            radio_mode=radio_mode,
+                            start_item=start_item,
+                            shuffle=shuffle,
+                        )
+                        retried = True
+                except BaseException:
+                    pass
+            if not retried:
+                if ctx_set:
+                    self._playback_context_by_queue.pop(qid, None)
+                if option in (QueueOption.REPLACE, QueueOption.PLAY):
+                    self._clear_pending()
+                raise
         except BaseException:
+            if ctx_set:
+                self._playback_context_by_queue.pop(qid, None)
             if option in (QueueOption.REPLACE, QueueOption.PLAY):
                 self._clear_pending()
             raise
+        if ctx_set and (ctx := self._playback_context_by_queue.get(qid)) is not None:
+            ctx.command_done = True
+            await self.refresh_queue_items(force=True)
 
     async def refresh_queue_items(self, force: bool = False) -> list[QueueItem]:
         if not self.client:
@@ -1690,8 +1836,31 @@ class MAService:
         except Exception as err:
             logger.debug("Could not load the queue items: %s", err)
             items = []
+        # Re-read the current item AFTER awaiting get_queue_items so we don't emit a stale ID
+        # captured before MA processed play_media (which would show track #0 in "Next up").
+        q = self.client.player_queues.get(qid)
+        cur_id = q.current_item.queue_item_id if q and q.current_item else None
+        item_ids = {qi.queue_item_id for qi in items}
+        if (not cur_id or cur_id not in item_ids) and items:
+            cur_idx = getattr(q, "current_index", None) if q is not None else None
+            if isinstance(cur_idx, int) and 0 <= cur_idx < len(items):
+                cur_id = items[cur_idx].queue_item_id
+            elif self._optimistic_track is not None:
+                opt_uri = self._optimistic_track.get("uri") or ""
+                if opt_uri:
+                    for qi in items:
+                        if getattr(qi.media_item, "uri", None) == opt_uri:
+                            cur_id = qi.queue_item_id
+                            break
+        key = (qid, q.items if q else None, cur_id)
         self._cached_queue_items = items
         self._last_fetched_queue_key = key
+        if (ctx := self._playback_context_by_queue.get(qid)) is not None and ctx.command_done and ctx.queue_item_ids is None:
+            ids = {qi.queue_item_id for qi in items if qi.queue_item_id} - ctx.excluded_item_ids
+            if ids:
+                ctx.queue_item_ids = ids
+                ctx.truncated = len(items) >= 250
+                self._emit_state()
         for cb in list(self._queue_listeners):
             self.runner.call_ui(cb, items, cur_id or "")
         return items
@@ -1891,10 +2060,15 @@ class MAService:
         async def _populate(folder: RecommendationFolder) -> RecommendationFolder:
             fid = (getattr(folder, "item_id", "") or "").casefold()
             fname = (getattr(folder, "name", "") or "").casefold()
+            ftkey = (getattr(folder, "translation_key", "") or "").casefold()
             if (
                 fid in ("recently_added_tracks", "recent_tracks")
                 or "recently added tracks" in fname
                 or "recent tracks" in fname
+                or "artist_events" in fid
+                or "artist-events" in fid
+                or "artist_events" in ftkey
+                or "artist events" in fname
             ):
                 folder.items = []
                 return folder
@@ -1922,8 +2096,43 @@ class MAService:
                 logger.debug("Error loading Discover '%s': %s", folder.name, err)
             return folder
 
+        def _is_radio_folder(folder: RecommendationFolder) -> bool:
+            fid = (getattr(folder, "item_id", "") or "").casefold()
+            fname = (getattr(folder, "name", "") or "").casefold()
+            ftkey = (getattr(folder, "translation_key", "") or "").casefold()
+            text = f"{fid} {ftkey} {fname}"
+            if any(kw in text for kw in ("radio", "emisora", "station")):
+                return True
+            items = getattr(folder, "items", None) or []
+            return bool(items) and all(
+                getattr(it, "media_type", None) == MediaType.RADIO for it in items
+            )
+
+        def _is_recent_folder(folder: RecommendationFolder) -> bool:
+            fid = (getattr(folder, "item_id", "") or "").casefold()
+            fname = (getattr(folder, "name", "") or "").casefold()
+            ftkey = (getattr(folder, "translation_key", "") or "").casefold()
+            text = f"{fid} {ftkey} {fname}"
+            return any(kw in text for kw in ("recent", "reciente", "escuchado", "añadido"))
+
         populated = await asyncio.gather(*(_populate(f) for f in folders))
-        return [f for f in populated if getattr(f, "items", None)]
+        result = [f for f in populated if getattr(f, "items", None)]
+        last_recent_idx = -1
+        for idx, folder in enumerate(result):
+            if not _is_radio_folder(folder) and _is_recent_folder(folder):
+                last_recent_idx = idx
+        if last_recent_idx >= 0:
+            radios_above: list[RecommendationFolder] = []
+            reordered: list[RecommendationFolder] = []
+            for idx, folder in enumerate(result):
+                if idx < last_recent_idx and _is_radio_folder(folder):
+                    radios_above.append(folder)
+                else:
+                    reordered.append(folder)
+                    if idx == last_recent_idx:
+                        reordered.extend(radios_above)
+            result = reordered
+        return result
 
     async def get_home_content(self) -> HomeContent:
         if not self.client:
@@ -2178,6 +2387,7 @@ class MAService:
             return album, []
         full = await self.fetch_fresh_item(album)
         tracks: list[Track] = []
+        tried: set[tuple[str, str]] = {(str(full.provider), str(full.item_id))}
         try:
             tracks = list(await self.client.music.get_album_tracks(full.item_id, full.provider))
         except Exception:
@@ -2196,54 +2406,165 @@ class MAService:
                     real_alb = getattr(full_tr, "album", None)
                     if real_alb is not None and getattr(real_alb, "item_id", None):
                         cand = await self.fetch_fresh_item(real_alb)
-                        cand_tracks = list(
-                            await self.client.music.get_album_tracks(cand.item_id, cand.provider)
-                        )
-                        if cand_tracks:
-                            full, tracks = cand, cand_tracks
+                        ckey = (str(cand.provider), str(cand.item_id))
+                        if ckey not in tried:
+                            tried.add(ckey)
+                            cand_tracks = list(
+                                await self.client.music.get_album_tracks(cand.item_id, cand.provider)
+                            )
+                            if cand_tracks:
+                                full, tracks = cand, cand_tracks
                 except Exception:
                     pass
 
         if not tracks:
             alb_name = (getattr(full, "name", "") or "").strip()
-            if alb_name:
-                artist_hint = ""
-                if source_track is not None:
-                    artist_hint = format_artists(source_track).casefold()
-                if not artist_hint:
-                    artist_hint = format_artists(full).casefold()
-                try:
-                    candidates: list[Any] = list(
-                        await self.client.music.get_library_albums(search=alb_name)
-                    )
-                    if not candidates:
-                        s_res = await self.client.music.search(
-                            alb_name, media_types=[MediaType.ALBUM]
-                        )
-                        candidates = list(getattr(s_res, "albums", None) or [])
+            if alb_name and not alb_name.endswith((" - Video Album", " (Video Album)")):
+                # Collect individual artist names (multi-artist albums often differ in order,
+                # separator '&' vs ',', or only list one primary artist across providers).
+                artist_tokens: list[str] = []
+                for src in (source_track, full):
+                    for ar in getattr(src, "artists", None) or ():
+                        aname = (getattr(ar, "name", "") or "").strip().casefold()
+                        if not aname:
+                            continue
+                        for part in (aname, *[p.strip() for p in aname.replace(" & ", ",").split(",")]):
+                            if len(part) >= 2 and part not in artist_tokens:
+                                artist_tokens.append(part)
+                target_year = getattr(full, "year", None)
+
+                async def _try_candidates(candidates: list[Any]) -> tuple[Any, list[Track]] | None:
                     exact = [
                         c
                         for c in candidates
-                        if (getattr(c, "name", "") or "").casefold() == alb_name.casefold()
-                    ] or candidates
-                    if artist_hint:
-                        by_artist = [
-                            c for c in exact if artist_hint in format_artists(c).casefold()
-                        ]
-                        if by_artist:
-                            exact = by_artist
-                    if exact:
-                        cand = await self.fetch_fresh_item(exact[0])
-                        cand_tracks = list(
-                            await self.client.music.get_album_tracks(cand.item_id, cand.provider)
+                        if (getattr(c, "name", "") or "").strip().casefold() == alb_name.casefold()
+                        and (str(getattr(c, "provider", "")), str(getattr(c, "item_id", "")))
+                        not in tried
+                    ]
+                    if not exact:
+                        return None
+
+                    def _score(c: Any) -> tuple[int, int]:
+                        c_art = format_artists(c).casefold()
+                        art_hits = sum(1 for tok in artist_tokens if tok in c_art)
+                        yr_hit = 1 if (target_year and getattr(c, "year", None) == target_year) else 0
+                        return (art_hits, yr_hit)
+
+                    if artist_tokens:
+                        scored = [(_score(c), c) for c in exact]
+                        matched = [c for sc, c in sorted(scored, key=lambda p: p[0], reverse=True) if sc[0] > 0]
+                    else:
+                        matched = exact
+
+                    for c in matched[:5]:
+                        ckey = (str(getattr(c, "provider", "")), str(getattr(c, "item_id", "")))
+                        if ckey in tried:
+                            continue
+                        tried.add(ckey)
+                        try:
+                            cand = await self.fetch_fresh_item(c)
+                            tried.add((str(cand.provider), str(cand.item_id)))
+                            cand_tracks = list(
+                                await self.client.music.get_album_tracks(cand.item_id, cand.provider)
+                            )
+                            if cand_tracks:
+                                return cand, cand_tracks
+                        except Exception:
+                            continue
+                    return None
+
+                try:
+                    lib_cands = list(
+                        await self.client.music.get_library_albums(search=alb_name)
+                    )
+                    hit = await _try_candidates(lib_cands)
+                    if hit is None:
+                        s_res = await self.client.music.search(
+                            alb_name, media_types=[MediaType.ALBUM]
                         )
-                        if cand_tracks:
-                            full, tracks = cand, cand_tracks
+                        hit = await _try_candidates(list(getattr(s_res, "albums", None) or []))
+                    if hit is not None:
+                        full, tracks = hit
                 except Exception:
                     pass
 
+        self._merge_shared_track_artists(full, tracks)
         await self.mark_favorite_tracks(tracks)
         return full, tracks
+
+    def _available_provider_ids(self) -> set[str]:
+        """Domains and instance IDs of currently available providers on the MA server."""
+        if not self.client:
+            return set()
+        provs = getattr(self.client, "providers", None)
+        if not provs:
+            return set()
+        if isinstance(provs, dict):
+            provs = provs.values()
+        ids: set[str] = set()
+        for p in provs:
+            if getattr(p, "available", True):
+                if d := getattr(p, "domain", None):
+                    ids.add(str(d))
+                if inst := getattr(p, "instance_id", None):
+                    ids.add(str(inst))
+        return ids
+
+    def _has_available_provider(self, item: Any) -> bool:
+        """False when an item's provider_mappings only point to unavailable/removed providers."""
+        pms = getattr(item, "provider_mappings", None) or ()
+        if not pms:
+            return True
+        avail = self._available_provider_ids()
+        if not avail:
+            return True
+        for pm in pms:
+            if not getattr(pm, "available", True):
+                continue
+            dom = str(getattr(pm, "provider_domain", "") or "")
+            inst = str(getattr(pm, "provider_instance", "") or "")
+            if dom in avail or inst in avail:
+                return True
+        return False
+
+    @staticmethod
+    def _norm_artist_name(name: str) -> str:
+        """Normalizes an artist name for deduplication ('&' vs 'and', extra spaces)."""
+        return " ".join((name or "").strip().casefold().replace("&", " and ").split())
+
+    @staticmethod
+    def _merge_shared_track_artists(album: Any, tracks: list[Track]) -> None:
+        """If every track on an album shares an artist missing from album.artists, include it."""
+        if not tracks or not hasattr(album, "artists"):
+            return
+        track_artist_lists = [
+            list(getattr(tr, "artists", None) or ())
+            for tr in tracks
+            if getattr(tr, "artists", None)
+        ]
+        if not track_artist_lists:
+            return
+        norm = MAService._norm_artist_name
+        common_names: set[str] | None = None
+        for ars in track_artist_lists:
+            names = {norm(getattr(a, "name", "")) for a in ars if getattr(a, "name", "")}
+            common_names = names if common_names is None else (common_names & names)
+            if not common_names:
+                return
+        existing = list(getattr(album, "artists", None) or ())
+        existing_names = {norm(getattr(a, "name", "")) for a in existing if getattr(a, "name", "")}
+        added = False
+        for ar in track_artist_lists[0]:
+            nm = norm(getattr(ar, "name", ""))
+            if nm in common_names and nm not in existing_names:
+                existing.append(ar)
+                existing_names.add(nm)
+                added = True
+        if added:
+            try:
+                album.artists = existing
+            except Exception:
+                pass
 
     async def get_playlist_tracks(self, playlist: Playlist | ItemMapping) -> tuple[Any, list[Any]]:
         if not self.client:
@@ -2319,10 +2640,10 @@ class MAService:
         album_lists = [list(r) for r in all_res[:n_alb] if isinstance(r, list)]
         track_lists = [list(r) for r in all_res[n_alb:] if isinstance(r, list)]
 
-        # Merge albums/singles, preferring the library version and avoiding duplicates
+        # Merge albums/singles, preferring the library version (with an available provider)
         merged_albums: list[Album] = []
         seen_mappings: set[tuple[str, str]] = set()
-        seen_names: set[tuple[str, Any]] = set()
+        seen_names_idx: dict[tuple[str, Any], int] = {}
 
         # Library items first (indexing them so the UI can highlight them)
         first_batch = album_lists[0] if album_lists else []
@@ -2344,14 +2665,17 @@ class MAService:
                     (getattr(alb, "name", "") or "").casefold().strip(),
                     getattr(alb, "album_type", None),
                 )
-                if not is_lib and (pms & seen_mappings or name_key in seen_names):
+                if name_key in seen_names_idx:
+                    idx = seen_names_idx[name_key]
+                    if not self._has_available_provider(merged_albums[idx]) and self._has_available_provider(alb):
+                        merged_albums[idx] = alb
+                        seen_mappings.update(pms)
                     continue
-                if name_key in seen_names and is_lib:
-                    # Already added as a library item
+                if not is_lib and (pms & seen_mappings):
                     continue
+                seen_names_idx[name_key] = len(merged_albums)
                 merged_albums.append(alb)
                 seen_mappings.update(pms)
-                seen_names.add(name_key)
 
         merged_tracks: list[Track] = []
         seen_track_names: set[str] = set()

@@ -16,6 +16,7 @@ from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 from music_assistant_models.enums import MediaType, PlaybackState, QueueOption
 from music_assistant_models.media_items import SearchResults
 
+from .. import __version__
 from ..artwork import ArtworkLoader
 from ..icons import make_icon_image, set_button_svg
 from ..ma_service import ArtistDetail, HomeContent, MAService, NowPlayingState, format_artists
@@ -1259,9 +1260,10 @@ class MainWindow(Adw.ApplicationWindow):
         if info is not None:
             server_ver = f"{info.server_version} (API schema {info.schema_version})"
         return [
+            ("CERO version", __version__),
             ("Server", sess.server_url or "—"),
             ("Server name", str(getattr(info, "name", "") or "") if info else ""),
-            ("Version", server_ver),
+            ("Server version", server_ver),
             ("Status", "Connected" if client else "Disconnected"),
             ("Authentication", auth),
             ("This device", sess.local_player_name),
@@ -2209,6 +2211,9 @@ class MainWindow(Adw.ApplicationWindow):
         hdr.set_ellipsize(Pango.EllipsizeMode.END)
         self._center_body.append(hdr)
 
+        if res.artists:
+            self._append_card_shelf("Artists", list(res.artists), highlight_library=True)
+
         if res.albums:
             self._append_card_shelf("Albums", list(res.albums), highlight_library=True)
 
@@ -2234,8 +2239,6 @@ class MainWindow(Adw.ApplicationWindow):
                 tracks_box.append(row)
             self._center_body.append(tracks_box)
 
-        if res.artists:
-            self._append_card_shelf("Artists", list(res.artists), highlight_library=True)
         if res.playlists:
             self._append_card_shelf("Playlists", list(res.playlists), highlight_library=True)
         if res.radio:
@@ -2281,7 +2284,7 @@ class MainWindow(Adw.ApplicationWindow):
                 self.ma_service.get_album_tracks(album, source_track=source_track),
                 on_success=lambda pair: self._render_collection_view(
                     badge="ALBUM",
-                    title=getattr(pair[0], "name", "Album"),
+                    title=self.ma_service.display_name(pair[0]) or "Album",
                     subtitle=f"{media_subtitle(pair[0])} • {len(pair[1])} tracks",
                     cover_url=self.ma_service.resolve_image_url(pair[0], size=300),
                     cover_kind="album",
@@ -2474,7 +2477,7 @@ class MainWindow(Adw.ApplicationWindow):
             else []
         )
         if album_artists:
-            sub_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            sub_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
             sub_row.set_valign(Gtk.Align.CENTER)
             for idx_a, art_obj in enumerate(album_artists):
                 art_name = getattr(art_obj, "name", "")

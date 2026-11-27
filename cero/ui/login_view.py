@@ -9,6 +9,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk
 
+from .. import __version__
 from ..ma_service import DiscoveredServer, MAService
 
 
@@ -40,6 +41,9 @@ class LoginView(Gtk.Box):
         subtitle.add_css_class("subtitle-dim")
         brand_box.append(title)
         brand_box.append(subtitle)
+        version_lbl = Gtk.Label(label=f"Version {__version__}")
+        version_lbl.add_css_class("muted-label")
+        brand_box.append(version_lbl)
         card.append(brand_box)
 
         # Servers automatically discovered via mDNS on the local network

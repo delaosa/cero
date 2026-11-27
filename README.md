@@ -253,7 +253,7 @@ scripts/                  install-launcher.sh, local-install.sh, publish-aur.sh
 - Application id: `xyz.delaosa.CERO` (desktop file `xyz.delaosa.CERO.desktop`, icon
   `xyz.delaosa.CERO`).
 - MPRIS bus name: `org.mpris.MediaPlayer2.cero`.
-- `cero.svg` is the scalable application icon; `cero.desktop` is a launcher template.
+- `cero.svg` is the scalable application icon.
 - The Python package is built with setuptools (`pyproject.toml`) and ships `style.css`
   as package data.
 

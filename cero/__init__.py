@@ -2,4 +2,4 @@
 
 __app_id__ = "xyz.delaosa.CERO"
 __app_name__ = "CERO"
-__version__ = "0.1.0"
+__version__ = "0.1.1"
