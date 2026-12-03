@@ -773,22 +773,31 @@ class MAService:
         "subsonic": "Subsonic",
     }
 
-    @staticmethod
-    def _strip_ep_suffix(name: str) -> str:
-        """Removes trailing ' - EP' or ' (EP)' from an album title."""
+    _ALBUM_TYPE_SUFFIXES: tuple[str, ...] = (
+        " - Video Album",
+        " (Video Album)",
+        " - Single",
+        " (Single)",
+        " - EP",
+        " (EP)",
+    )
+
+    @classmethod
+    def _strip_album_type_suffix(cls, name: str) -> str:
+        """Removes trailing album type suffixes (' - EP', ' - Single', ' - Video Album', etc.)."""
         text = (name or "").strip()
-        for suffix in (" - EP", " (EP)"):
+        for suffix in cls._ALBUM_TYPE_SUFFIXES:
             if text.endswith(suffix) and len(text) > len(suffix):
                 return text[: -len(suffix)].rstrip()
         return text
 
     @classmethod
     def display_name(cls, item: Any) -> str:
-        """Name to show for an item; strips EP suffix on albums and appends service on favorites playlists."""
+        """Name to show for an item; strips album type suffixes and appends service on favorites playlists."""
         name = getattr(item, "name", "") or ""
         mt = getattr(item, "media_type", None)
         if mt == MediaType.ALBUM:
-            return cls._strip_ep_suffix(name)
+            return cls._strip_album_type_suffix(name)
         domain = cls.favorites_playlist_domain(item) if mt == MediaType.PLAYLIST else None
         if not domain:
             return name
@@ -858,7 +867,7 @@ class MAService:
             title = getattr(media_item, "name", "") or qi.name or ""
             artist = format_artists(media_item)
             album_obj = getattr(media_item, "album", None)
-            album = self._strip_ep_suffix(getattr(album_obj, "name", "")) if album_obj else ""
+            album = self._strip_album_type_suffix(getattr(album_obj, "name", "")) if album_obj else ""
             uri = getattr(media_item, "uri", "") or ""
             favorite = bool(getattr(media_item, "favorite", False))
             duration = float(qi.duration or getattr(media_item, "duration", 0) or 0)
@@ -873,7 +882,7 @@ class MAService:
             pm = player.current_media
             title = pm.title or ""
             artist = pm.artist or ""
-            album = self._strip_ep_suffix(pm.album or "")
+            album = self._strip_album_type_suffix(pm.album or "")
             uri = pm.uri or ""
             queue_item_id = pm.queue_item_id or ""
             image_url = pm.image_url or ""
@@ -1225,7 +1234,7 @@ class MAService:
         return {
             "title": getattr(media, "name", "") or getattr(item, "name", "") or "",
             "artist": format_artists(media),
-            "album": self._strip_ep_suffix(getattr(alb_obj, "name", "")) if alb_obj else "",
+            "album": self._strip_album_type_suffix(getattr(alb_obj, "name", "")) if alb_obj else "",
             "uri": getattr(media, "uri", "") or "",
             "queue_item_id": getattr(item, "queue_item_id", "") or "",
             "image_url": self.resolve_image_url(item, size=300)
@@ -2057,6 +2066,14 @@ class MAService:
             logger.debug("Could not load Discover recommendations: %s", err)
             return []
 
+        def _is_recently_played_folder(fid: str, fname: str, ftkey: str) -> bool:
+            return (
+                fid in ("recently_played", "reproducciones_recientes")
+                or ftkey == "recently_played"
+                or "recently played" in fname
+                or "reproducciones recientes" in fname
+            )
+
         async def _populate(folder: RecommendationFolder) -> RecommendationFolder:
             fid = (getattr(folder, "item_id", "") or "").casefold()
             fname = (getattr(folder, "name", "") or "").casefold()
@@ -2072,7 +2089,21 @@ class MAService:
             ):
                 folder.items = []
                 return folder
+            is_rp = _is_recently_played_folder(fid, fname, ftkey)
+            if fid == "recently_played" or ftkey == "recently_played":
+                try:
+                    rp_albums = await self.client.music.recently_played(  # type: ignore[union-attr]
+                        limit=16,
+                        media_types=[MediaType.ALBUM],
+                        fully_played_only=False,
+                    )
+                    folder.items = self._filter_dedup_albums(list(rp_albums))
+                except Exception as err:
+                    logger.debug("Error loading Recently played albums: %s", err)
+                return folder
             if getattr(folder, "items", None):
+                if is_rp:
+                    folder.items = self._filter_dedup_albums(list(folder.items))
                 return folder
             try:
                 raw_items = await self.client.send_command(  # type: ignore[union-attr]
@@ -2085,9 +2116,9 @@ class MAService:
                     for obj in (raw_items or [])
                     if isinstance(obj, dict) and obj.get("media_type") != MediaType.FOLDER.value
                 ]
-                fname = (getattr(folder, "name", "") or "").casefold()
-                fid = (getattr(folder, "item_id", "") or "").casefold()
-                if "recent" in fname or "reciente" in fname or "recent" in fid or "played" in fid:
+                if is_rp:
+                    parsed = self._filter_dedup_albums(parsed)
+                elif "recent" in fname or "reciente" in fname or "recent" in fid or "played" in fid:
                     parsed = [
                         it for it in parsed if getattr(it, "media_type", None) != MediaType.PLAYLIST
                     ]
@@ -2134,17 +2165,56 @@ class MAService:
             result = reordered
         return result
 
+    def _filter_dedup_albums(self, items: list[Any]) -> list[Any]:
+        """Keeps only playable albums/singles/EPs (no playlists, tracks, artists, radios, or video albums) without duplicates."""
+        out: list[Any] = []
+        seen_uris: set[str] = set()
+        seen_pms: set[tuple[str, str]] = set()
+        seen_title_idx: dict[tuple[str, str], int] = {}
+        for it in items:
+            if getattr(it, "media_type", None) != MediaType.ALBUM:
+                continue
+            raw_name = (getattr(it, "name", "") or "").strip()
+            if raw_name.endswith((" - Video Album", " (Video Album)")):
+                continue
+            uri = str(getattr(it, "uri", "") or "")
+            if uri and uri in seen_uris:
+                continue
+            pms = {
+                (str(getattr(pm, "provider_domain", "")), str(getattr(pm, "item_id", "")))
+                for pm in (getattr(it, "provider_mappings", None) or ())
+                if getattr(pm, "item_id", None)
+            }
+            if getattr(it, "provider", None) and getattr(it, "item_id", None):
+                pms.add((str(it.provider), str(it.item_id)))
+            if pms and (pms & seen_pms):
+                continue
+            norm_title = self._strip_album_type_suffix(raw_name).casefold()
+            norm_art = self._norm_artist_name(format_artists(it))
+            tkey = (norm_title, norm_art)
+            if norm_title and tkey in seen_title_idx:
+                idx = seen_title_idx[tkey]
+                if not self._has_available_provider(out[idx]) and self._has_available_provider(it):
+                    out[idx] = it
+                    if uri:
+                        seen_uris.add(uri)
+                    seen_pms.update(pms)
+                continue
+            if norm_title:
+                seen_title_idx[tkey] = len(out)
+            if uri:
+                seen_uris.add(uri)
+            seen_pms.update(pms)
+            out.append(it)
+        return out
+
     async def get_home_content(self) -> HomeContent:
         if not self.client:
             return HomeContent()
         tasks = await asyncio.gather(
             self.client.music.recently_played(
-                limit=12,
-                media_types=[
-                    MediaType.ALBUM,
-                    MediaType.TRACK,
-                    MediaType.RADIO,
-                ],
+                limit=16,
+                media_types=[MediaType.ALBUM],
                 fully_played_only=False,
             ),
             self.get_discover_folders(),
@@ -2159,7 +2229,7 @@ class MAService:
             return list(val) if isinstance(val, list) else []
 
         content = HomeContent(
-            recently_played=_ok(tasks[0]),
+            recently_played=self._filter_dedup_albums(_ok(tasks[0])),
             recommendations=_ok(tasks[1]),
             playlists=_ok(tasks[2]),
             albums=_ok(tasks[3]),
@@ -2642,7 +2712,7 @@ class MAService:
 
         # Merge albums/singles, preferring the library version (with an available provider)
         merged_albums: list[Album] = []
-        seen_mappings: set[tuple[str, str]] = set()
+        seen_mapping_idx: dict[tuple[str, str], int] = {}
         seen_names_idx: dict[tuple[str, Any], int] = {}
 
         # Library items first (indexing them so the UI can highlight them)
@@ -2653,7 +2723,6 @@ class MAService:
 
         for batch in album_lists:
             for alb in batch:
-                is_lib = getattr(alb, "provider", "") == "library" or self.is_in_library(alb)
                 pms = {
                     (str(getattr(pm, "provider_domain", "")), str(getattr(pm, "item_id", "")))
                     for pm in (getattr(alb, "provider_mappings", None) or ())
@@ -2662,20 +2731,23 @@ class MAService:
                 if getattr(alb, "provider", None) and getattr(alb, "item_id", None):
                     pms.add((str(alb.provider), str(alb.item_id)))
                 name_key = (
-                    (getattr(alb, "name", "") or "").casefold().strip(),
+                    self._strip_album_type_suffix(getattr(alb, "name", "")).casefold(),
                     getattr(alb, "album_type", None),
                 )
-                if name_key in seen_names_idx:
-                    idx = seen_names_idx[name_key]
-                    if not self._has_available_provider(merged_albums[idx]) and self._has_available_provider(alb):
-                        merged_albums[idx] = alb
-                        seen_mappings.update(pms)
+                dup_idx = next((seen_mapping_idx[k] for k in pms if k in seen_mapping_idx), None)
+                if dup_idx is None:
+                    dup_idx = seen_names_idx.get(name_key)
+                if dup_idx is not None:
+                    if not self._has_available_provider(merged_albums[dup_idx]) and self._has_available_provider(alb):
+                        merged_albums[dup_idx] = alb
+                    for k in pms:
+                        seen_mapping_idx.setdefault(k, dup_idx)
                     continue
-                if not is_lib and (pms & seen_mappings):
-                    continue
-                seen_names_idx[name_key] = len(merged_albums)
+                idx = len(merged_albums)
+                seen_names_idx[name_key] = idx
+                for k in pms:
+                    seen_mapping_idx[k] = idx
                 merged_albums.append(alb)
-                seen_mappings.update(pms)
 
         merged_tracks: list[Track] = []
         seen_track_names: set[str] = set()

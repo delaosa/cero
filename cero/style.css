@@ -427,6 +427,18 @@ menubutton.sort-pill-btn > button:hover {
   background-color: rgba(148, 163, 184, 0.22);
 }
 
+.track-row.unavailable {
+  opacity: 0.42;
+}
+
+.track-row.unavailable:hover {
+  background-color: transparent;
+}
+
+.track-row.unavailable:hover .track-num-lbl {
+  opacity: 1;
+}
+
 .track-row-play-btn {
   background: transparent;
   border: none;

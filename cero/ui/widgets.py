@@ -671,7 +671,12 @@ def attach_media_context_menu(
             fn()
 
         mt = getattr(item, "media_type", None)
-        playable = getattr(item, "is_playable", True) and not is_video_album(item)
+        is_vid = is_video_album(item)
+        playable = (
+            getattr(item, "is_playable", True)
+            and getattr(item, "available", True)
+            and not is_vid
+        )
 
         if playable:
             box.append(
@@ -732,7 +737,14 @@ def attach_media_context_menu(
             )
         else:
             unplayable_lbl = Gtk.Label(
-                label="Video albums cannot be played", xalign=0.0
+                label=(
+                    "Video albums cannot be played"
+                    if is_vid
+                    else "Track unavailable"
+                    if mt == MediaType.TRACK
+                    else "Not available to play"
+                ),
+                xalign=0.0,
             )
             unplayable_lbl.add_css_class("muted-label")
             unplayable_lbl.set_margin_start(10)
@@ -1084,7 +1096,7 @@ def _album_type_from_hints(album: Any) -> str:
     """Album type label from the explicit type, or from the version / provider URL when the type is generic."""
     at = getattr(album, "album_type", None)
     label = _ALBUM_TYPE_LABELS.get(at, "") if at is not None else ""
-    if label and at != AlbumType.ALBUM:
+    if at in (AlbumType.SINGLE, AlbumType.EP):
         return label
     version = (getattr(album, "version", "") or "").strip().casefold()
     for lab in ("Single", "EP", "Live", "Soundtrack", "Compilation"):
@@ -1202,8 +1214,15 @@ class TrackRow(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         self.track = track
         self.uri = str(getattr(track, "uri", "") or "")
+        is_available = bool(getattr(track, "available", True)) and bool(
+            getattr(track, "is_playable", True)
+        )
         self.add_css_class("track-row")
-        self.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        if is_available:
+            self.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        else:
+            self.add_css_class("unavailable")
+            self.set_tooltip_text("Track unavailable")
 
         is_playing = bool(active_uri and self.uri and active_uri == self.uri)
         if is_playing:
@@ -1242,14 +1261,15 @@ class TrackRow(Gtk.Box):
             self._num_stack.set_visible_child_name("num")
         num_slot.set_child(self._num_stack)
 
-        play_btn = Gtk.Button()
-        play_btn.add_css_class("track-row-play-btn")
-        play_btn.set_halign(Gtk.Align.CENTER)
-        play_btn.set_valign(Gtk.Align.CENTER)
-        set_button_svg(play_btn, "play", size=14, color="#FFFFFF")
-        play_btn.set_tooltip_text(f"Play {name}")
-        play_btn.connect("clicked", lambda _b: on_activate(track))
-        num_slot.add_overlay(play_btn)
+        if is_available:
+            play_btn = Gtk.Button()
+            play_btn.add_css_class("track-row-play-btn")
+            play_btn.set_halign(Gtk.Align.CENTER)
+            play_btn.set_valign(Gtk.Align.CENTER)
+            set_button_svg(play_btn, "play", size=14, color="#FFFFFF")
+            play_btn.set_tooltip_text(f"Play {name}")
+            play_btn.connect("clicked", lambda _b: on_activate(track))
+            num_slot.add_overlay(play_btn)
         self.append(num_slot)
 
         if show_cover:
@@ -1318,14 +1338,18 @@ class TrackRow(Gtk.Box):
         queue_btn = Gtk.Button()
         queue_btn.add_css_class("icon-flat-btn")
         set_button_svg(queue_btn, "queue", size=16, color="#B3B3B3")
-        queue_btn.set_tooltip_text("Add to queue")
         queue_btn.set_valign(Gtk.Align.CENTER)
-        queue_btn.connect(
-            "clicked",
-            lambda _b: ma_service.runner.submit(
-                ma_service.play_media(track, option=QueueOption.ADD)
-            ),
-        )
+        if is_available:
+            queue_btn.set_tooltip_text("Add to queue")
+            queue_btn.connect(
+                "clicked",
+                lambda _b: ma_service.runner.submit(
+                    ma_service.play_media(track, option=QueueOption.ADD)
+                ),
+            )
+        else:
+            queue_btn.set_sensitive(False)
+            queue_btn.set_tooltip_text("Track unavailable")
         self.append(queue_btn)
 
         fav_btn = Gtk.Button()
@@ -1368,6 +1392,8 @@ class TrackRow(Gtk.Box):
         click.set_button(1)
 
         def _on_click(_g: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
+            if not is_available:
+                return
             for btn in (num_slot, queue_btn, fav_btn):
                 al = btn.get_allocation()
                 if al.width > 0 and al.x <= x <= al.x + al.width and al.y <= y <= al.y + al.height:

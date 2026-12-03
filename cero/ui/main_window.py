@@ -32,6 +32,7 @@ from .widgets import (
     TrackRow,
     attach_media_context_menu,
     album_type_label,
+    format_duration,
     is_video_album,
     make_cover_frame,
     make_library_toggle_button,
@@ -2470,6 +2471,9 @@ class MainWindow(Adw.ApplicationWindow):
         t_lbl.set_ellipsize(Pango.EllipsizeMode.END)
         info_box.append(t_lbl)
 
+        total_dur = format_duration(
+            sum(float(getattr(tr, "duration", 0) or 0) for tr in tracks)
+        )
         album_artists = (
             getattr(parent_playable, "artists", None) or []
             if not isinstance(parent_playable, list)
@@ -2496,12 +2500,15 @@ class MainWindow(Adw.ApplicationWindow):
             yr = getattr(parent_playable, "year", None)
             tail_parts = [str(yr)] if yr else []
             tail_parts.append(f"{len(tracks)} tracks")
+            if total_dur:
+                tail_parts.append(total_dur)
             tail_lbl = Gtk.Label(label=" • " + " • ".join(tail_parts), xalign=0.0)
             tail_lbl.add_css_class("subtitle-dim")
             sub_row.append(tail_lbl)
             info_box.append(sub_row)
         else:
-            s_lbl = Gtk.Label(label=subtitle, xalign=0.0)
+            full_sub = f"{subtitle} • {total_dur}" if total_dur else subtitle
+            s_lbl = Gtk.Label(label=full_sub, xalign=0.0)
             s_lbl.add_css_class("subtitle-dim")
             info_box.append(s_lbl)
 
@@ -2513,11 +2520,16 @@ class MainWindow(Adw.ApplicationWindow):
         actions.set_margin_top(6)
         actions.set_margin_bottom(4)
 
+        has_playable_tracks = any(
+            getattr(tr, "available", True) and getattr(tr, "is_playable", True)
+            for tr in tracks
+        )
+
         play_all_btn = Gtk.Button()
         play_all_btn.add_css_class("cero-accent-fab")
         set_button_svg(play_all_btn, "play", size=24, color="#FFFFFF")
         play_all_btn.set_tooltip_text("Play")
-        play_all_btn.set_sensitive(bool(tracks))
+        play_all_btn.set_sensitive(has_playable_tracks)
         # Playlist sorting: "custom" is the playlist's own order
         sort_state = {"mode": "custom", "desc": False}
 
@@ -2537,7 +2549,14 @@ class MainWindow(Adw.ApplicationWindow):
                     _play_target(),
                     option=QueueOption.REPLACE,
                     shuffle=False,
-                    preview_item=(_ordered_tracks()[0] if tracks else None),
+                    preview_item=next(
+                        (
+                            tr
+                            for tr in _ordered_tracks()
+                            if getattr(tr, "available", True) and getattr(tr, "is_playable", True)
+                        ),
+                        None,
+                    ),
                 )
             ),
         )
@@ -2547,7 +2566,7 @@ class MainWindow(Adw.ApplicationWindow):
         shuffle_btn.add_css_class("icon-flat-btn")
         set_button_svg(shuffle_btn, "shuffle", size=24, color="#94A3B8")
         shuffle_btn.set_tooltip_text("Shuffle play")
-        shuffle_btn.set_sensitive(bool(tracks))
+        shuffle_btn.set_sensitive(has_playable_tracks)
         shuffle_btn.connect(
             "clicked",
             lambda _b: self.ma_service.runner.submit(
