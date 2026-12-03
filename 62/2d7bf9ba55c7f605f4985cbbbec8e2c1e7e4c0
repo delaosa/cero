@@ -1,0 +1,20 @@
+cero/ma_service.py
+  h_ce3d10d71229de 776-787,789,796,800,870,885,1237,2069-2076,2092-2103,2105-2106,2119-2121,2168-2210,2216-2217,2232,2715,2734,2737-2744,2746-2749
+cero/style.css
+  h_ce3d10d71229de 430-441
+cero/ui/main_window.py
+  h_ce3d10d71229de 35,2474-2476,2503-2504,2510-2511,2523-2527,2532,2552-2559,2569
+cero/ui/widgets.py
+  h_ce3d10d71229de 674-679,740-747,1099,1217-1219,1221-1225,1264-1272,1342-1352,1395-1396
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "622d7bf9ba55c7f605f4985cbbbec8e2c1e7e4c0",
+  "prompts": {},
+  "humans": {
+    "h_ce3d10d71229de": {
+      "author": "delaosa <delaosa@gmail.com>"
+    }
+  }
+}
